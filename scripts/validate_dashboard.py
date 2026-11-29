@@ -44,6 +44,7 @@ MODERN2026_UNSUPPORTED = {
 }
 
 VALID_COMPARISON_ROWS = {'first', 'second', 'last', 'total'}
+VALID_SERIES_TYPES = {'column', 'bar', 'line', 'area', 'scatter'}
 PREFERRED_SLUG_RE = re.compile(r"^[A-Za-z0-9]{22}$")
 LEGACY_YES_NO_RE = re.compile(
     r"^\s*(modern2026|crossfilter_enabled|show_comparison|comparison_reverse_colors|"
@@ -51,6 +52,29 @@ LEGACY_YES_NO_RE = re.compile(
     r"transpose|truncate_text|enable_conditional_formatting|stacking_enabled)\s*:\s*(yes|no)\s*$",
     re.MULTILINE | re.IGNORECASE,
 )
+
+
+def _split_unquoted_semicolons(fmt):
+    """Split an Excel value_format string on ';' outside double quotes."""
+    sections = []
+    current = []
+    in_quotes = False
+    for ch in fmt:
+        if ch == '"':
+            in_quotes = not in_quotes
+        if ch == ';' and not in_quotes:
+            sections.append(''.join(current))
+            current = []
+        else:
+            current.append(ch)
+    sections.append(''.join(current))
+    return sections
+
+
+def _count_condition_brackets(fmt):
+    """Count Excel conditional brackets like [>=1000] outside double quotes."""
+    stripped = re.sub(r'"[^"]*"', '', fmt)
+    return len(re.findall(r'\[(?:<=|>=|<|>|=)[^\]]+\]', stripped))
 
 
 def validate_dashboard_dict(dash, filepath):
@@ -293,6 +317,30 @@ def validate_dashboard_dict(dash, filepath):
                 errors.append(
                     f"[{dash_name} -> {ename}] 'comparison_series: {comp_series}' is not present in element 'fields: {fields_list}'."
                 )
+
+        # Check series_types against Looker's 5 Highcharts-permitted series names
+        series_types = elem.get('series_types')
+        if isinstance(series_types, dict):
+            for s_key, s_val in series_types.items():
+                if str(s_val) not in VALID_SERIES_TYPES:
+                    errors.append(
+                        f"[{dash_name} -> {ename}] Invalid series_types['{s_key}']: '{s_val}'. "
+                        f"Looker's Highcharts adapter permits only {sorted(VALID_SERIES_TYPES)} "
+                        "(never 'looker_*', 'spline', or 'areaspline')."
+                    )
+
+        # Check Excel value_format / comparison_value_format section & condition limits
+        for fmt_key in ('value_format', 'comparison_value_format'):
+            fmt_val = elem.get(fmt_key)
+            if isinstance(fmt_val, str) and fmt_val.strip():
+                cond_count = _count_condition_brackets(fmt_val)
+                sec_count = len(_split_unquoted_semicolons(fmt_val))
+                if cond_count > 2 or sec_count > 3:
+                    errors.append(
+                        f"[{dash_name} -> {ename}] '{fmt_key}' has {sec_count} sections and {cond_count} conditional brackets. "
+                        "Looker's Excel format parser allows at most 3 sections (up to 2 [condition] branches + 1 fallback) "
+                        "and rejects 4+ conditional sections with 'Invalid value_format'."
+                    )
 
         # Check looker_boxplot constraints: 0 pivots and omit series_labels (URL-encodes onto Y-axis title)
         if etype == 'looker_boxplot':
